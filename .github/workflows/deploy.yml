@@ -1,0 +1,83 @@
+name: build-scan-deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REPOSITORY: petclinic
+  ECS_CLUSTER: petclinic-dev-cluster
+  ECS_SERVICE: petclinic-dev-app
+  TASK_FAMILY: petclinic-dev-app
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        run: |
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          echo "::add-mask::${ACCOUNT_ID}"
+          REGISTRY="${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+          aws ecr get-login-password --region "${AWS_REGION}" | docker login --username AWS --password-stdin "${REGISTRY}"
+          echo "REGISTRY=${REGISTRY}" >> "${GITHUB_ENV}"
+          echo "TAG=${GITHUB_SHA::12}" >> "${GITHUB_ENV}"
+
+      - name: Build image
+        run: |
+          IMAGE="${REGISTRY}/${ECR_REPOSITORY}:${TAG}"
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false -t "${IMAGE}" --load .
+          echo "IMAGE=${IMAGE}" >> "${GITHUB_ENV}"
+
+      - name: Push image
+        run: docker push "${IMAGE}"
+
+      - name: Vulnerability scan gate (block on CRITICAL)
+        run: |
+          aws ecr start-image-scan --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" || echo "scan already started"
+          aws ecr wait image-scan-complete --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}"
+          COUNTS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanFindings.findingSeverityCounts' --output json)"
+          echo "Scan result: ${COUNTS}"
+          CRITICAL="$(echo "${COUNTS}" | jq -r '.CRITICAL // 0')"
+          if [ "${CRITICAL}" -gt 0 ]; then
+            echo "Blocked: ${CRITICAL} CRITICAL vulnerabilities found"
+            exit 1
+          fi
+
+      - name: Register new task definition
+        run: |
+          aws ecs describe-task-definition --task-definition "${TASK_FAMILY}" --region "${AWS_REGION}" --query taskDefinition > td.json
+          jq --arg IMAGE "${IMAGE}" '
+            .containerDefinitions |= map(if .name == "app" then .image = $IMAGE else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+          ' td.json > new-td.json
+          TD_ARN="$(aws ecs register-task-definition --cli-input-json file://new-td.json --region "${AWS_REGION}" --query 'taskDefinition.taskDefinitionArn' --output text)"
+          echo "TD_ARN=${TD_ARN}" >> "${GITHUB_ENV}"
+
+      - name: Deploy to ECS (rolling)
+        run: |
+          aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${TD_ARN}" --region "${AWS_REGION}" > /dev/null
+          aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"
+          echo "Deployed ${IMAGE}"
