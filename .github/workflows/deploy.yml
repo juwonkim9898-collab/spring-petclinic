@@ -59,7 +59,7 @@ jobs:
           aws ecr start-image-scan --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" || echo "manual scan not needed or not supported"
           STATUS="NOTFOUND"
           for i in $(seq 1 30); do
-            OUT="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanStatus.status' --output text 2>&1)" && RC=0 || RC=$?
+            OUT="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --no-paginate --query 'imageScanStatus.status' --output text 2>&1)" && RC=0 || RC=$?
             if [ "${RC}" -ne 0 ]; then
               echo "attempt ${i}: ${OUT}"
               case "${OUT}" in
@@ -75,7 +75,7 @@ jobs:
             sleep 10
           done
           if [ "${STATUS}" != "COMPLETE" ] && [ "${STATUS}" != "ACTIVE" ]; then echo "scan did not finish in time"; exit 1; fi
-          COUNTS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanFindings.findingSeverityCounts' --output json)"
+          COUNTS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --no-paginate --query 'imageScanFindings.findingSeverityCounts' --output json)"
           echo "Scan result: ${COUNTS}"
           if [ -z "${COUNTS}" ] || [ "${COUNTS}" = "null" ]; then
             echo "Blocked: severity counts unavailable (fail closed)"
@@ -101,5 +101,6 @@ jobs:
           aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${TD_ARN}" --region "${AWS_REGION}" > /dev/null
           aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"
           echo "Deployed ${IMAGE}"
+
 
 
