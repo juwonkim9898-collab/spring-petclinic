@@ -56,31 +56,30 @@ jobs:
 
       - name: Vulnerability scan gate (block on CRITICAL)
         run: |
-          aws ecr start-image-scan --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" || echo "manual scan not needed or not supported"
-          STATUS="NOTFOUND"
-          for i in $(seq 1 30); do
-            OUT="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --no-paginate --query 'imageScanStatus.status' --output text 2>&1)" && RC=0 || RC=$?
+          STATUS="NONE"
+          COUNTS="null"
+          for i in $(seq 1 60); do
+            OUT="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --no-paginate --query '[imageScanStatus.status, imageScanFindings.findingSeverityCounts]' --output json 2>&1)" && RC=0 || RC=$?
             if [ "${RC}" -ne 0 ]; then
               echo "attempt ${i}: ${OUT}"
               case "${OUT}" in
                 *AccessDenied*|*UnauthorizedOperation*) echo "permission error, stopping"; exit 1 ;;
               esac
-              STATUS="NOTFOUND"
-            else
-              STATUS="${OUT}"
-              echo "scan status: ${STATUS} (attempt ${i})"
+              sleep 10
+              continue
             fi
-            if [ "${STATUS}" = "COMPLETE" ] || [ "${STATUS}" = "ACTIVE" ]; then break; fi
+            STATUS="$(echo "${OUT}" | jq -r '.[0] // "NONE"')"
+            COUNTS="$(echo "${OUT}" | jq -c '.[1]')"
+            echo "scan status: ${STATUS}, counts: ${COUNTS} (attempt ${i})"
             if [ "${STATUS}" = "FAILED" ] || [ "${STATUS}" = "UNSUPPORTED_IMAGE" ]; then echo "scan failed: ${STATUS}"; exit 1; fi
+            if { [ "${STATUS}" = "COMPLETE" ] || [ "${STATUS}" = "ACTIVE" ]; } && [ "${COUNTS}" != "null" ]; then break; fi
             sleep 10
           done
-          if [ "${STATUS}" != "COMPLETE" ] && [ "${STATUS}" != "ACTIVE" ]; then echo "scan did not finish in time"; exit 1; fi
-          COUNTS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --no-paginate --query 'imageScanFindings.findingSeverityCounts' --output json)"
-          echo "Scan result: ${COUNTS}"
-          if [ -z "${COUNTS}" ] || [ "${COUNTS}" = "null" ]; then
-            echo "Blocked: severity counts unavailable (fail closed)"
+          if { [ "${STATUS}" != "COMPLETE" ] && [ "${STATUS}" != "ACTIVE" ]; } || [ "${COUNTS}" = "null" ]; then
+            echo "Blocked: scan result unavailable (fail closed)"
             exit 1
           fi
+          echo "Scan result: ${COUNTS}"
           CRITICAL="$(echo "${COUNTS}" | jq -r '.CRITICAL // 0')"
           if [ "${CRITICAL}" -gt 0 ]; then
             echo "Blocked: ${CRITICAL} CRITICAL vulnerabilities found"
@@ -101,6 +100,7 @@ jobs:
           aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${TD_ARN}" --region "${AWS_REGION}" > /dev/null
           aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"
           echo "Deployed ${IMAGE}"
+
 
 
 
