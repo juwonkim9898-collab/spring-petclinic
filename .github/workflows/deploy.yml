@@ -56,16 +56,27 @@ jobs:
 
       - name: Vulnerability scan gate (block on CRITICAL)
         run: |
-          aws ecr start-image-scan --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" || echo "scan already started"
-          aws ecr wait image-scan-complete --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}"
+          aws ecr start-image-scan --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" || echo "manual scan not needed or not supported"
+          STATUS="NOTFOUND"
+          for i in $(seq 1 60); do
+            STATUS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanStatus.status' --output text 2>/dev/null || echo NOTFOUND)"
+            echo "scan status: ${STATUS} (attempt ${i})"
+            if [ "${STATUS}" = "COMPLETE" ] || [ "${STATUS}" = "ACTIVE" ]; then break; fi
+            if [ "${STATUS}" = "FAILED" ] || [ "${STATUS}" = "UNSUPPORTED_IMAGE" ]; then echo "scan failed: ${STATUS}"; exit 1; fi
+            sleep 10
+          done
+          if [ "${STATUS}" != "COMPLETE" ] && [ "${STATUS}" != "ACTIVE" ]; then echo "scan did not finish in time"; exit 1; fi
           COUNTS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanFindings.findingSeverityCounts' --output json)"
           echo "Scan result: ${COUNTS}"
+          if [ -z "${COUNTS}" ] || [ "${COUNTS}" = "null" ]; then
+            echo "Blocked: severity counts unavailable (fail closed)"
+            exit 1
+          fi
           CRITICAL="$(echo "${COUNTS}" | jq -r '.CRITICAL // 0')"
           if [ "${CRITICAL}" -gt 0 ]; then
             echo "Blocked: ${CRITICAL} CRITICAL vulnerabilities found"
             exit 1
           fi
-
       - name: Register new task definition
         run: |
           aws ecs describe-task-definition --task-definition "${TASK_FAMILY}" --region "${AWS_REGION}" --query taskDefinition > td.json
@@ -81,3 +92,4 @@ jobs:
           aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${TD_ARN}" --region "${AWS_REGION}" > /dev/null
           aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"
           echo "Deployed ${IMAGE}"
+
