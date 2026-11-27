@@ -58,9 +58,18 @@ jobs:
         run: |
           aws ecr start-image-scan --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" || echo "manual scan not needed or not supported"
           STATUS="NOTFOUND"
-          for i in $(seq 1 60); do
-            STATUS="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanStatus.status' --output text 2>/dev/null || echo NOTFOUND)"
-            echo "scan status: ${STATUS} (attempt ${i})"
+          for i in $(seq 1 30); do
+            OUT="$(aws ecr describe-image-scan-findings --repository-name "${ECR_REPOSITORY}" --image-id imageTag="${TAG}" --region "${AWS_REGION}" --query 'imageScanStatus.status' --output text 2>&1)" && RC=0 || RC=$?
+            if [ "${RC}" -ne 0 ]; then
+              echo "attempt ${i}: ${OUT}"
+              case "${OUT}" in
+                *AccessDenied*|*UnauthorizedOperation*) echo "permission error, stopping"; exit 1 ;;
+              esac
+              STATUS="NOTFOUND"
+            else
+              STATUS="${OUT}"
+              echo "scan status: ${STATUS} (attempt ${i})"
+            fi
             if [ "${STATUS}" = "COMPLETE" ] || [ "${STATUS}" = "ACTIVE" ]; then break; fi
             if [ "${STATUS}" = "FAILED" ] || [ "${STATUS}" = "UNSUPPORTED_IMAGE" ]; then echo "scan failed: ${STATUS}"; exit 1; fi
             sleep 10
@@ -92,4 +101,5 @@ jobs:
           aws ecs update-service --cluster "${ECS_CLUSTER}" --service "${ECS_SERVICE}" --task-definition "${TD_ARN}" --region "${AWS_REGION}" > /dev/null
           aws ecs wait services-stable --cluster "${ECS_CLUSTER}" --services "${ECS_SERVICE}" --region "${AWS_REGION}"
           echo "Deployed ${IMAGE}"
+
 
